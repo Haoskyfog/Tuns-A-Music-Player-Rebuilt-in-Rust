@@ -1,0 +1,173 @@
+//! 歌曲和歌单。
+
+use std::collections::{HashMap, HashSet};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Song {
+    /// Apple Music 里的编号；同一首歌在不同歌单里编号相同
+    pub db: i64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub seconds: u32,
+    pub liked: bool,
+}
+
+impl Song {
+    /// 同一张专辑共用封面
+    pub fn cover(&self) -> String {
+        format!("{}|{}", self.artist, self.album)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    /// 每一项是歌曲在 Library::songs 里的位置
+    pub songs: Vec<usize>,
+    pub loaded: bool,
+}
+
+impl Playlist {
+    pub fn empty(id: String, name: String) -> Self {
+        Self { id, name, songs: Vec::new(), loaded: false }
+    }
+}
+
+#[derive(Default)]
+pub struct Library {
+    pub songs: Vec<Song>,
+    pub playlists: Vec<Playlist>,
+    known: HashMap<i64, usize>,
+    /// 内容每变一次加一，界面据此决定要不要重画
+    pub version: u32,
+}
+
+impl Library {
+    /// 收下一首歌，返回它的位置；已经有了就更新
+    pub fn add(&mut self, song: Song) -> usize {
+        self.version += 1;
+        if let Some(&at) = self.known.get(&song.db) {
+            self.songs[at] = song;
+            return at;
+        }
+        self.known.insert(song.db, self.songs.len());
+        self.songs.push(song);
+        self.songs.len() - 1
+    }
+
+    pub fn fill(&mut self, playlist: &str, songs: Vec<Song>) {
+        let songs = songs.into_iter().map(|song| self.add(song)).collect();
+        if let Some(list) = self.playlists.iter_mut().find(|list| list.id == playlist) {
+            (list.songs, list.loaded) = (songs, true);
+        }
+    }
+
+    pub fn find(&self, playlist: &str) -> Option<usize> {
+        self.playlists.iter().position(|list| list.id == playlist)
+    }
+
+    /// 某首歌在哪个歌单的第几首（取封面、点收藏时要用）
+    pub fn locate(&self, song: usize) -> Option<(&str, usize)> {
+        self.playlists.iter().find_map(|list| {
+            let index = list.songs.iter().position(|&s| s == song)?;
+            Some((list.id.as_str(), index))
+        })
+    }
+
+    /// 在所有歌单里找歌，歌名最匹配的排前面。空格隔开的每个词都要出现
+    pub fn search(&self, query: &str) -> Vec<usize> {
+        let query = fold(query);
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        for &at in self.playlists.iter().flat_map(|list| &list.songs) {
+            if !seen.insert(at) {
+                continue;
+            }
+            let song = &self.songs[at];
+            let [title, artist, album] = [&song.title, &song.artist, &song.album].map(|text| fold(text));
+            if words.iter().all(|word| [&title, &artist, &album].iter().any(|text| text.contains(word))) {
+                let rank = match () {
+                    _ if title.starts_with(query.trim()) => 0,
+                    _ if words.iter().all(|word| title.contains(word)) => 1,
+                    _ if words.iter().any(|word| artist.contains(word)) => 2,
+                    _ => 3,
+                };
+                found.push((rank, at));
+            }
+        }
+        found.sort_by_key(|(rank, _)| *rank); // 同级保持歌单里的顺序
+        found.into_iter().map(|(_, at)| at).collect()
+    }
+
+    pub fn minutes(&self, songs: &[usize]) -> u32 {
+        songs.iter().map(|&song| self.songs[song].seconds).sum::<u32>() / 60
+    }
+
+    /// 演示数据，测试、截图和 `--demo` 时用
+    pub fn demo() -> Self {
+        let mut library = Self::default();
+        let songs = [
+            ("远山", "林间", "清晨六点", 232), ("灯塔来信", "北岸", "潮汐表", 225), ("正午的风", "林间", "正午", 198),
+            ("雨落湖面", "北岸", "雨季", 250), ("纸船", "小满", "单曲", 176), ("橘色海岸", "长街", "日落之前", 214),
+            ("晚归", "长街", "日落之前", 241), ("夜航", "星图", "北纬四十度", 208), ("雾中芦苇", "林间", "清晨六点", 263),
+            ("屋檐", "小满", "听雨", 187), ("守灯人", "北岸", "潮汐表", 305), ("返程", "星图", "北纬四十度", 229),
+            ("编译中", "零点", "终端", 193), ("第三杯咖啡", "零点", "终端", 171), ("白噪音", "屋顶", "专注", 420),
+            ("缩进", "零点", "终端", 204), ("提交", "屋顶", "专注", 238), ("月光邮局", "小满", "听雨", 256),
+            ("深海", "星图", "静", 312), ("晚安，灯塔", "北岸", "潮汐表", 274),
+        ];
+        let song = |(i, (title, artist, album, seconds)): (usize, (&str, &str, &str, u32))| Song {
+            db: i as i64 + 1,
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            seconds,
+            liked: i % 4 == 1,
+        };
+        let songs: Vec<Song> = songs.into_iter().enumerate().map(song).collect();
+        let lists: [(&str, &[usize]); 3] = [
+            ("湖边清晨", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            ("写代码专用", &[7, 12, 2, 13, 5, 14, 15, 1, 16, 0]),
+            ("睡前", &[3, 17, 10, 18, 7, 9, 19, 8]),
+        ];
+        for (name, picks) in lists {
+            library.playlists.push(Playlist::empty(name.into(), name.into()));
+            library.fill(name, picks.iter().map(|&i| songs[i].clone()).collect());
+        }
+        library
+    }
+}
+
+/// 忽略大小写、全角半角和字母上的符号，搜 “briet” 也能找到 “BRÍET”
+fn fold(text: &str) -> String {
+    text.nfkd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_is_forgiving_and_ranks_titles_first() {
+        let mut library = Library::demo();
+        library.songs[3].artist = "BRÍET".into();
+        library.songs[5].album = "灯塔".into();
+        assert_eq!(library.search("briet"), [3]);
+        assert_eq!(library.search("ＢＲＩＥＴ 湖"), [3]);
+        // 《灯塔来信》歌名开头就是，《晚安，灯塔》歌名里有，《橘色海岸》只有专辑名有
+        assert_eq!(library.search("灯塔"), [1, 19, 5]);
+        assert!(library.search("不存在").is_empty());
+    }
+
+    #[test]
+    fn the_same_song_in_two_playlists_is_stored_once() {
+        let library = Library::demo();
+        assert_eq!(library.songs.len(), 20);
+        let night = library.playlists[0].songs[7];
+        assert_eq!(library.songs[night].title, "夜航");
+        assert!(library.playlists[1].songs.contains(&night));
+    }
+}

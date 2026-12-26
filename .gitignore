@@ -1,0 +1,8 @@
+/target
+/shots
+/dist
+
+.DS_Store
+/.*/
+/site/
+.env*
