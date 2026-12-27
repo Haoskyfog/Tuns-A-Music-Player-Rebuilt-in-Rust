@@ -4,18 +4,37 @@ use crate::player::Mode;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Settings {
     pub frosted: bool,
     pub lyrics: bool,
     /// 用户点过“连接 Apple Music”，下次自动连接
     pub connected: bool,
     pub mode: Mode,
+    /// 上次选的歌单
+    pub playlist: Option<String>,
 }
 
 fn path() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     Some(home.join("Library/Application Support/tuns/settings.json"))
+}
+
+/// 程序万一出错退出，把原因记到 ~/Library/Logs/Tuns/crash.log，方便查找
+pub fn log_crashes() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(home) = std::env::var_os("HOME") {
+            let folder = PathBuf::from(home).join("Library/Logs/Tuns");
+            let _ = std::fs::create_dir_all(&folder);
+            let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+            let trace = std::backtrace::Backtrace::force_capture();
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(folder.join("crash.log")) {
+                let _ = std::io::Write::write_all(&mut file, format!("[{when}] {info}\n{trace}\n\n").as_bytes());
+            }
+        }
+        usual(info);
+    }));
 }
 
 /// 软件以前叫 pixel-player：把旧的设置和缓存搬过来，不用重新设置
@@ -48,14 +67,14 @@ impl Settings {
         let value: Value = serde_json::from_str(text).unwrap_or_default();
         let on = |name: &str| value[name].as_bool().unwrap_or(false);
         let mode = value["mode"].as_u64().and_then(|at| Mode::ALL.get(at as usize)).copied().unwrap_or_default();
-        Self { frosted: on("frosted"), lyrics: on("lyrics"), connected: on("connected"), mode }
+        Self { frosted: on("frosted"), lyrics: on("lyrics"), connected: on("connected"), mode, playlist: value["playlist"].as_str().map(Into::into) }
     }
 
-    fn text(self) -> String {
-        json!({ "frosted": self.frosted, "lyrics": self.lyrics, "connected": self.connected, "mode": self.mode as usize }).to_string()
+    fn text(&self) -> String {
+        json!({ "frosted": self.frosted, "lyrics": self.lyrics, "connected": self.connected, "mode": self.mode as usize, "playlist": self.playlist }).to_string()
     }
 
-    pub fn save(self) {
+    pub fn save(&self) {
         if let Some(path) = path() {
             let _ = path.parent().map(std::fs::create_dir_all);
             let _ = std::fs::write(path, self.text());
@@ -87,7 +106,7 @@ mod tests {
 
     #[test]
     fn survives_a_round_trip_and_damage() {
-        let settings = Settings { frosted: true, lyrics: false, connected: true, mode: Mode::Shuffle };
+        let settings = Settings { frosted: true, lyrics: false, connected: true, mode: Mode::Shuffle, playlist: Some("ABC".into()) };
         assert_eq!(Settings::parse(&settings.text()), settings);
         assert_eq!(Settings::parse("{坏了"), Settings::default());
     }

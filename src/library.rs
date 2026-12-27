@@ -58,6 +58,45 @@ impl Library {
         self.songs.len() - 1
     }
 
+    /// Apple Music 报告正在放的歌。已经认识的只更新收藏，绝不改写歌名
+    pub fn adopt(&mut self, song: Song) -> usize {
+        let known = |s: &Song| s.db == song.db && s.title == song.title;
+        // 先看编号对应的那首；编号撞上了别的歌，就当成另一首
+        let at = self.known.get(&song.db).copied().filter(|&at| known(&self.songs[at])).or_else(|| self.songs.iter().position(known));
+        match at {
+            Some(at) => {
+                if self.songs[at].liked != song.liked {
+                    self.songs[at].liked = song.liked;
+                    self.version += 1;
+                }
+                at
+            }
+            None => {
+                self.version += 1;
+                self.songs.push(song);
+                self.songs.len() - 1
+            }
+        }
+    }
+
+    /// 收下最新的歌单目录：改名、添加新歌单，已有歌单的位置不变
+    pub fn catalogue(&mut self, fresh: Vec<Playlist>) {
+        for list in fresh {
+            match self.playlists.iter_mut().find(|old| old.id == list.id) {
+                Some(old) if old.name == list.name => continue,
+                Some(old) => old.name = list.name,
+                None => self.playlists.push(list),
+            }
+            self.version += 1;
+        }
+    }
+
+    /// 只有一个歌单里有这首歌时，才能断定它属于哪里
+    pub fn only_home(&self, song: usize) -> Option<usize> {
+        let mut homes = (0..self.playlists.len()).filter(|&p| self.playlists[p].songs.contains(&song));
+        homes.next().filter(|_| homes.next().is_none())
+    }
+
     pub fn fill(&mut self, playlist: &str, songs: Vec<Song>) {
         let songs = songs.into_iter().map(|song| self.add(song)).collect();
         if let Some(list) = self.playlists.iter_mut().find(|list| list.id == playlist) {
@@ -169,5 +208,28 @@ mod tests {
         let night = library.playlists[0].songs[7];
         assert_eq!(library.songs[night].title, "夜航");
         assert!(library.playlists[1].songs.contains(&night));
+    }
+
+    #[test]
+    fn a_muddled_report_never_rewrites_a_playlist() {
+        let mut library = Library::demo();
+        let before = library.songs[0].clone();
+        // 编号是第一首的，歌名却是别人的
+        let at = library.adopt(Song { title: "别的歌".into(), ..before.clone() });
+        assert_eq!(library.songs[0], before);
+        assert_eq!(library.songs[at].title, "别的歌");
+        assert_eq!(library.adopt(Song { title: "别的歌".into(), ..before.clone() }), at); // 不会越攒越多
+        assert_eq!(library.adopt(Song { liked: true, ..before }), 0);
+        assert!(library.songs[0].liked);
+    }
+
+    #[test]
+    fn refreshing_keeps_playlists_in_place() {
+        let mut library = Library::demo();
+        let fresh = ["新歌单", "睡前", "湖边清晨"].map(|id| Playlist::empty(id.into(), format!("{id}!")));
+        library.catalogue(fresh.into());
+        let names: Vec<_> = library.playlists.iter().map(|list| list.name.as_str()).collect();
+        assert_eq!(names, ["湖边清晨!", "写代码专用", "睡前!", "新歌单!"]);
+        assert_eq!(library.playlists[0].songs.len(), 12);
     }
 }

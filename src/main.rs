@@ -63,6 +63,7 @@ fn main() {
         shots::save_all("shots");
         return;
     }
+    settings::log_crashes();
     settings::adopt_old_files();
     let demo = std::env::args().any(|arg| arg == "--demo");
     let settings = if demo { Settings::default() } else { Settings::load() };
@@ -72,6 +73,7 @@ fn main() {
     }
     world.book.enabled = settings.lyrics;
     world.player.mode = settings.mode;
+    world.player.hint = settings.playlist.clone();
     keep_awake();
     let event_loop = EventLoop::new().expect("无法创建事件循环");
     event_loop.run_app(&mut App::new(world, settings, demo)).expect("程序异常退出");
@@ -156,6 +158,11 @@ impl App {
     fn act(&mut self, action: Action) {
         perform(&mut self.world, &mut self.view, &action);
         match action {
+            Action::Play(playlist, _) => {
+                let id = self.world.library.playlists.get(playlist).map(|list| list.id.clone());
+                self.world.player.hint = id.clone();
+                self.remember(|settings| settings.playlist = id);
+            }
             Action::Mode(mode) => self.remember(|settings| settings.mode = mode),
             Action::Frosted(frosted) => self.remember(|settings| settings.frosted = frosted),
             Action::Lyrics(on) => self.remember(|settings| settings.lyrics = on),

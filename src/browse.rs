@@ -44,7 +44,7 @@ pub struct Browse {
     /// 内容每变一次加一，界面据此决定要不要重画
     pub stamp: u32,
     /// 搜索之前在看哪个歌单，清空搜索后回到那里
-    home: usize,
+    pub home: usize,
     scrolls: HashMap<Source, f32>,
     seen: u32,
 }

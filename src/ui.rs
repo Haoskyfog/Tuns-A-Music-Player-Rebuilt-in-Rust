@@ -693,13 +693,19 @@ pub fn library(ui: &mut Ui, scene: &Scene) -> Shown {
     Shown { action, scroll }
 }
 
-/// 播放列表里的第几首。搜索结果没有自己的播放队列，所以到它所在的歌单里播放
+/// 播放列表里的第几首。搜索结果没有自己的播放队列，所以到它所在的歌单里播放：
+/// 先看搜索前正在看的那个，再看其他的
 fn play_from(scene: &Scene, listing: &Listing, index: usize) -> Option<Action> {
     if let Some(playlist) = listing.playlist() {
         return Some(Action::Play(playlist, index));
     }
     let library = &scene.world.library;
-    let (id, index) = library.locate(*listing.songs.get(index)?)?;
+    let song = *listing.songs.get(index)?;
+    let home = scene.view.browse.home;
+    if let Some(index) = library.playlists.get(home).and_then(|list| list.songs.iter().position(|&s| s == song)) {
+        return Some(Action::Play(home, index));
+    }
+    let (id, index) = library.locate(song)?;
     Some(Action::Play(library.find(id)?, index))
 }
 
@@ -864,8 +870,8 @@ fn history(ui: &mut Ui, scene: &Scene, side: Rect) -> Option<Action> {
         1.0 - far.powi(3)
     };
     let around = (reach / STEP) as usize + 2;
-    let first = (focus.max(0.0) as usize).saturating_sub(around);
     let last = (focus.max(0.0) as usize + around + 1).min(graph.nodes.len());
+    let first = (focus.max(0.0) as usize).saturating_sub(around).min(last);
 
     let link = |a: Pos2, b: Pos2, color: Color32, strength: f32| {
         let y = (a.y + b.y) * 0.5;

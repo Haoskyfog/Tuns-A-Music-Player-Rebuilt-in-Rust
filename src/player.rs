@@ -72,6 +72,10 @@ pub struct Player {
     pub orders: Vec<Order>,
     /// 刚操作完的一小会儿里，它报告的可能还是旧状态，先不理会
     hold: f32,
+    /// 刚点的歌，以及最多再等它多少秒。网络慢时 Music 要过一会儿才真正换歌
+    awaiting: Option<(i64, f32)>,
+    /// 上次在这里选的歌单。一首歌在好几个歌单里、Music 又不说是哪个时，用它判断
+    pub hint: Option<String>,
     /// 用户在这里点过歌、改过队列或模式。没有的话只跟随，不干预它
     touched: bool,
     /// 它自己的循环和随机设置，用来推断它接下来会放什么
@@ -102,6 +106,8 @@ impl Default for Player {
             remote: false,
             orders: Vec::new(),
             hold: 0.0,
+            awaiting: None,
+            hint: None,
             touched: false,
             native: ("off".into(), false),
             predictable: true,
@@ -212,7 +218,9 @@ impl Player {
         self.mix();
         self.load(library);
         if let Some((playlist, index)) = self.queue[self.index].place.clone() {
-            self.order(Order::Play { playlist, index });
+            let db = library.songs[self.queue[self.index].song].db;
+            self.order(Order::Play { playlist, index, db });
+            self.awaiting = Some((db, 8.0));
         }
     }
 
@@ -315,6 +323,7 @@ impl Player {
     /// 这一首自然放完后，接着放队列里第几首
     fn upcoming(&self) -> Option<usize> {
         match self.mode {
+            _ if self.queue.is_empty() => None, // 刚启动，还不知道在放什么
             Mode::LoopOne => Some(self.index),
             _ if self.index + 1 < self.queue.len() => Some(self.index + 1),
             Mode::List => None,
@@ -326,7 +335,7 @@ impl Player {
         if self.lonely() {
             // 电台之类：不知道下一首是什么，等 Apple Music 告诉我们
             self.order(Order::Next);
-            self.hold = 0.0;
+            (self.hold, self.awaiting) = (0.0, None);
         } else if self.index + 1 < self.queue.len() {
             // 按队列顺序走，不用 `jump`：那是给“挑一首歌”用的
             self.index += 1;
@@ -342,7 +351,7 @@ impl Player {
             self.seek(0.0);
         } else if self.lonely() {
             self.order(Order::Previous);
-            self.hold = 0.0;
+            (self.hold, self.awaiting) = (0.0, None);
         } else if !self.queue.is_empty() {
             self.index = self.index.checked_sub(1).unwrap_or(self.queue.len() - 1);
             self.start(library);
@@ -393,7 +402,11 @@ impl Player {
         if *shuffled || !self.predictable {
             return false;
         }
-        let count = library.find(&id).map_or(0, |list| library.playlists[list].songs.len());
+        let songs = library.find(&id).map_or(&[][..], |list| &library.playlists[list].songs);
+        if songs.get(index) != Some(&self.queue[self.index].song) {
+            return false; // 歌单变动过，序号错位了
+        }
+        let count = songs.len();
         let native = match repeat.as_str() {
             "one" => Some((id, index)),
             _ if index + 1 < count => Some((id, index + 1)),
@@ -438,6 +451,7 @@ impl Player {
     /// 时间前进 dt 秒
     pub fn tick(&mut self, library: &Library, dt: f32) {
         self.hold = (self.hold - dt).max(0.0);
+        self.awaiting = self.awaiting.map(|(db, left)| (db, left - dt)).filter(|(_, left)| *left > 0.0);
         if !self.playing || self.queue.is_empty() {
             return;
         }
@@ -458,6 +472,11 @@ impl Player {
         if self.hold > 0.0 {
             return;
         }
+        // 点的歌还没放出来，报告的仍是上一首：别被拉回去
+        if self.awaiting.is_some_and(|(db, _)| now.as_ref().is_none_or(|now| now.song.db != db)) {
+            return;
+        }
+        self.awaiting = None;
         // 这首刚好放完，正等着接下一首
         let ending = self.touched && self.playing && self.remaining_seconds() < 2.0 && self.upcoming().is_some();
         let Some(now) = now else {
@@ -471,10 +490,9 @@ impl Player {
         };
         self.native = (now.repeat, now.shuffle);
         // 它报告的歌可能不在任何歌单里，先收下
-        let song = match library.songs.iter().position(|s| s.db == now.song.db) {
-            Some(at) if library.songs[at] == now.song => at,
-            _ => library.add(now.song),
-        };
+        let song = library.adopt(now.song);
+        // 它明确说在放另一个歌单
+        let elsewhere = now.playlist.as_deref().and_then(|id| library.find(id)).is_some_and(|p| self.playlist != Some(p));
         let changed = self.current() != Some(song);
         if changed {
             let expected = self.upcoming().map(|at| self.queue[at].song);
@@ -485,12 +503,13 @@ impl Player {
             }
             // 先从当前位置往后找，再从头找
             let ahead = (self.index + 1..self.queue.len()).chain(0..self.index.min(self.queue.len()));
-            match ahead.into_iter().find(|&at| self.queue[at].song == song) {
+            let ours = !elsewhere || expected == Some(song);
+            match ahead.into_iter().find(|&at| ours && self.queue[at].song == song) {
                 Some(at) => self.index = at,
                 None => self.follow(library, song, now.playlist.as_deref(), now.index),
             }
             self.load(library);
-        } else if self.playlist.is_none() || (!self.touched && now.playlist.as_deref().and_then(|id| library.find(id)).is_some_and(|p| self.playlist != Some(p))) {
+        } else if self.playlist.is_none() || (!self.touched && elsewhere) {
             // 歌单刚读取完，或者用户在 Music 里换了歌单
             self.follow(library, song, now.playlist.as_deref(), now.index);
         }
@@ -503,8 +522,14 @@ impl Player {
 
     /// 用户在 Music 里放了别的歌：换成那首歌所在歌单的队列
     fn follow(&mut self, library: &Library, song: usize, playlist: Option<&str>, index: usize) {
-        // Apple Music 经常不报告歌单，这时按歌曲反查
-        let playlist = playlist.and_then(|id| library.find(id)).or_else(|| library.locate(song).and_then(|(id, _)| library.find(id)));
+        // Apple Music 经常只说在放“资料库”。这时只在有把握时认定歌单，
+        // 不随便挑一个：依次看正在听的、唯一有这首歌的、上次选的
+        let has = |p: &usize| library.playlists.get(*p).is_some_and(|list| list.songs.contains(&song));
+        let playlist = playlist
+            .and_then(|id| library.find(id))
+            .or(self.playlist.filter(has))
+            .or_else(|| library.only_home(song))
+            .or_else(|| self.hint.as_deref().and_then(|id| library.find(id)).filter(has));
         // 用编号核对位置：歌单里可能有重复的歌，报告的序号也未必准
         let place = playlist.and_then(|p| {
             let songs = &library.playlists[p].songs;
@@ -729,7 +754,7 @@ mod tests {
         assert!(near_the_end(|library, player| player.jump(library, 0)).1.orders.is_empty());
         // 插播了：到点换成插播的歌
         let (library, player) = near_the_end(|library, player| player.play_next(library, 9));
-        assert_eq!(player.orders, [Order::Play { playlist: "湖边清晨".into(), index: 9 }]);
+        assert_eq!(player.orders, [Order::Play { playlist: "湖边清晨".into(), index: 9, db: 10 }]);
         assert_eq!(player.song(&library).unwrap().title, "屋檐");
         // 单曲循环
         let (_, player) = near_the_end(|_, player| player.set_mode(Mode::LoopOne));
@@ -741,7 +766,7 @@ mod tests {
         let (mut library, mut player) = near_the_end(|library, player| player.jump(library, 0));
         let wrong = report(&library, 3, Some("写代码专用"), 0.1);
         player.sync(&mut library, wrong);
-        assert_eq!(player.orders, [Order::Play { playlist: "写代码专用".into(), index: 1 }]);
+        assert_eq!(player.orders, [Order::Play { playlist: "写代码专用".into(), index: 1, db: 13 }]);
         // 或者干脆停住了
         let (mut library, mut player) = near_the_end(|library, player| player.jump(library, 0));
         player.sync(&mut library, None);
@@ -756,11 +781,13 @@ mod tests {
         player.sync(&mut library, now);
         assert_eq!((player.playlist, player.index, player.position), (Some(1), 0, 30.0));
         player.next(&library);
-        assert_eq!(player.orders, [Order::Play { playlist: "写代码专用".into(), index: 1 }]);
+        assert_eq!(player.orders, [Order::Play { playlist: "写代码专用".into(), index: 1, db: 13 }]);
         let stale = report(&library, 7, Some("写代码专用"), 31.0);
         player.sync(&mut library, stale);
         assert_eq!(player.index, 1); // 没有被旧状态拉回去
         player.tick(&library, 2.0);
+        let arrived = report(&library, 12, Some("写代码专用"), 0.5);
+        player.sync(&mut library, arrived);
         let real = report(&library, 13, Some("写代码专用"), 5.0);
         player.sync(&mut library, real);
         assert_eq!(player.index, 3); // 用户在 Music 里换了歌，以它为准
@@ -793,5 +820,71 @@ mod tests {
         let shared = report(&library, 7, None, 5.0);
         player.sync(&mut library, shared);
         assert_eq!((player.playlist, player.index), (Some(1), 0));
+    }
+
+    #[test]
+    fn every_mode_survives_the_first_report_after_launch() {
+        for mode in Mode::ALL {
+            let mut library = Library::default();
+            let mut player = Player::remote();
+            player.mode = mode;
+            let song = Library::demo().songs[3].clone();
+            let now = Now { playing: true, position: 5.0, length: 250.0, song, playlist: None, index: 0, repeat: "off".into(), shuffle: false };
+            player.sync(&mut library, Some(now));
+            assert_eq!(player.queue.len(), 1, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_slow_song_does_not_throw_us_back_to_the_old_playlist() {
+        let (mut library, _) = demo();
+        let mut player = Player::remote();
+        let now = report(&library, 12, Some("写代码专用"), 30.0);
+        player.sync(&mut library, now);
+        player.play(&library, 2, 2); // 换到《睡前》，但这首要缓冲好几秒
+        for _ in 0..3 {
+            player.tick(&library, 1.5);
+            let old = report(&library, 12, Some("写代码专用"), 33.0);
+            player.sync(&mut library, old);
+            player.sync(&mut library, None);
+            assert_eq!((player.playlist, player.index, player.playing), (Some(2), 2, true));
+        }
+        let arrived = report(&library, 10, None, 0.2);
+        player.sync(&mut library, arrived);
+        assert_eq!((player.playlist, player.index), (Some(2), 2));
+        // 始终放不出来（比如没有版权），最后还是以 Music 为准
+        player.play(&library, 0, 0);
+        player.tick(&library, 9.0);
+        let old = report(&library, 10, Some("睡前"), 40.0);
+        player.sync(&mut library, old);
+        assert_eq!((player.playlist, player.index), (Some(2), 2));
+    }
+
+    #[test]
+    fn does_not_guess_when_a_song_is_in_several_playlists() {
+        let start = |hint: Option<&str>| {
+            let (mut library, _) = demo();
+            let mut player = Player::remote();
+            player.hint = hint.map(Into::into);
+            let now = report(&library, 7, Some("整个资料库"), 5.0); // 三个歌单里都有
+            player.sync(&mut library, now);
+            (player.playlist, player.index, player.song(&library).unwrap().title.clone())
+        };
+        assert_eq!(start(None), (None, 0, "夜航".into()));
+        assert_eq!(start(Some("睡前")), (Some(2), 4, "夜航".into()));
+        assert_eq!(start(Some("已删除的歌单")), (None, 0, "夜航".into()));
+    }
+
+    #[test]
+    fn switching_playlist_in_apple_music_is_followed_even_for_a_shared_song() {
+        let (mut library, _) = demo();
+        let mut player = Player::remote();
+        player.play(&library, 0, 0);
+        let now = report(&library, 0, Some("湖边清晨"), 1.0);
+        player.tick(&library, 2.0);
+        player.sync(&mut library, now);
+        let shared = report(&library, 7, Some("睡前"), 1.0);
+        player.sync(&mut library, shared);
+        assert_eq!((player.playlist, player.index), (Some(2), 4));
     }
 }

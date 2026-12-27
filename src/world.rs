@@ -22,6 +22,9 @@ pub enum Link {
     Broken(String),
 }
 
+/// 每隔多少秒看一次歌单有没有变动
+const CHECK: f32 = 30.0;
+
 pub struct World {
     pub library: Library,
     pub player: Player,
@@ -31,6 +34,8 @@ pub struct World {
     apple: Option<Apple>,
     /// 离下次询问播放状态还有多久
     ask_in: f32,
+    /// 离下次检查歌单变动还有多久
+    check_in: f32,
     asked: bool,
 }
 
@@ -39,7 +44,7 @@ impl World {
         let library = Library::demo();
         let mut player = Player::default();
         player.play(&library, 0, 1);
-        Self { library, player, covers: Covers::new(false), book: Book::new(false), link: Link::Demo, apple: None, ask_in: 0.0, asked: false }
+        Self { library, player, covers: Covers::new(false), book: Book::new(false), link: Link::Demo, apple: None, ask_in: 0.0, check_in: 0.0, asked: false }
     }
 
     /// 还没连接 Apple Music 的初始状态
@@ -52,6 +57,7 @@ impl World {
             link: Link::Idle,
             apple: None,
             ask_in: 1.0,
+            check_in: CHECK,
             asked: false,
         }
     }
@@ -79,8 +85,7 @@ impl World {
             match news {
                 News::Playlists(playlists) => {
                     self.link = Link::Ready;
-                    self.library.playlists = playlists;
-                    self.library.version += 1;
+                    self.library.catalogue(playlists);
                 }
                 News::Songs { playlist, songs } => self.library.fill(&playlist, songs),
                 News::State(now) => {
@@ -89,12 +94,19 @@ impl World {
                         self.player.sync(&mut self.library, now);
                     }
                 }
+                News::Unclear => self.asked = false,
                 News::Denied => self.link = Link::Denied,
                 News::Failed(reason) => self.link = Link::Broken(reason),
             }
         }
         for order in self.player.orders.drain(..) {
             apple.send(order);
+        }
+        self.check_in -= dt;
+        // 快换歌时不查，免得耽误接歌
+        if self.check_in <= 0.0 && !self.asked && !(self.player.playing && self.player.remaining_seconds() < 10.0) {
+            apple.send(Order::Check);
+            self.check_in = CHECK;
         }
         self.ask_in -= dt;
         if self.ask_in <= 0.0 && !self.asked {
@@ -111,10 +123,10 @@ impl World {
 
     /// 收藏或取消收藏，会写回 Apple Music
     pub fn like(&mut self, song: usize) {
-        let liked = !self.library.songs[song].liked;
+        let (liked, db) = (!self.library.songs[song].liked, self.library.songs[song].db);
         let order = match self.library.locate(song) {
-            Some((playlist, index)) => Order::Like { playlist: playlist.into(), index, liked },
-            None => Order::LikeCurrent(liked),
+            Some((playlist, index)) => Order::Like { playlist: playlist.into(), index, db, liked },
+            None => Order::LikeCurrent { db, liked },
         };
         self.library.songs[song].liked = liked;
         self.library.version += 1;

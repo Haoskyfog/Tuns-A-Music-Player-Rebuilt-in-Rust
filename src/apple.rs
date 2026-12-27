@@ -3,6 +3,7 @@
 use crate::library::{Playlist, Song};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc::{Receiver, Sender, channel},
@@ -17,6 +18,7 @@ pub struct Script {
 }
 
 pub struct Failure {
+    /// 0 表示脚本进程本身出了问题，其他是单次操作失败
     pub code: i64,
     pub message: String,
 }
@@ -50,15 +52,18 @@ impl Script {
 /// 发给 Apple Music 的操作
 #[derive(Debug, Clone, PartialEq)]
 pub enum Order {
-    Play { playlist: String, index: usize },
+    /// `db` 是歌曲编号，用来核对序号有没有错位
+    Play { playlist: String, index: usize, db: i64 },
     Resume,
     Pause,
     Next,
     Previous,
     Seek(f32),
-    Like { playlist: String, index: usize, liked: bool },
-    LikeCurrent(bool),
+    Like { playlist: String, index: usize, db: i64, liked: bool },
+    LikeCurrent { db: i64, liked: bool },
     State,
+    /// 看看歌单有没有变动，变了就重新读取
+    Check,
 }
 
 /// Apple Music 此刻在放什么
@@ -81,6 +86,8 @@ pub enum News {
     Playlists(Vec<Playlist>),
     Songs { playlist: String, songs: Vec<Song> },
     State(Option<Now>),
+    /// 这次没读清楚，保持原样
+    Unclear,
     /// 用户没有允许控制 Music
     Denied,
     Failed(String),
@@ -116,35 +123,58 @@ fn run(orders: Receiver<Order>, news: &Sender<News>) -> Result<(), Failure> {
         let _ = news.send(item);
     };
 
-    let lists = script.call("lists", json!({}))?;
-    let ids: Vec<String> = lists.as_array().into_iter().flatten().map(|p| words(&p["id"])).collect();
-    let playlists = lists.as_array().into_iter().flatten();
-    tell(News::Playlists(playlists.map(|p| Playlist::empty(words(&p["id"]), words(&p["name"]))).collect()));
-    tell(News::State(state(script.call("state", json!({}))?)));
-    for id in ids {
-        // 某个歌单读不出来，不影响其他歌单
-        let songs = script.call("tracks", json!({ "id": id })).map(|v| songs(&v)).unwrap_or_default();
-        tell(News::Songs { playlist: id, songs });
-    }
+    let mut known = HashMap::new();
+    check(&mut script, &mut known, news)?;
+    // 歌单都读好了再报告状态，才知道正在放的歌属于哪里
+    let first = script.call("state", json!({})).or_else(|failure| if failure.code == 0 { Err(failure) } else { Ok(Value::Null) })?;
+    tell(News::State(state(first)));
 
     for order in orders {
+        if order == Order::Check {
+            match check(&mut script, &mut known, news) {
+                Err(failure) if failure.code == 0 => return Err(failure),
+                _ => continue, // Music 正忙或已退出，下次再看
+            }
+        }
         let (name, args) = match &order {
-            Order::Play { playlist, index } => ("play", json!({ "id": playlist, "index": index })),
+            Order::Play { playlist, index, db } => ("play", json!({ "id": playlist, "index": index, "db": db })),
             Order::Resume => ("resume", json!({})),
             Order::Pause => ("pause", json!({})),
             Order::Next => ("next", json!({})),
             Order::Previous => ("previous", json!({})),
             Order::Seek(seconds) => ("seek", json!({ "seconds": seconds })),
-            Order::Like { playlist, index, liked } => ("like", json!({ "id": playlist, "index": index, "liked": liked })),
-            Order::LikeCurrent(liked) => ("likeCurrent", json!({ "liked": liked })),
-            Order::State => ("state", json!({})),
+            Order::Like { playlist, index, db, liked } => ("like", json!({ "id": playlist, "index": index, "db": db, "liked": liked })),
+            Order::LikeCurrent { db, liked } => ("likeCurrent", json!({ "db": db, "liked": liked })),
+            Order::State | Order::Check => ("state", json!({})),
         };
         match (script.call(name, args), order) {
             (Ok(value), Order::State) => tell(News::State(state(value))),
             // 换歌的瞬间可能读不到状态，下次再问就好
-            (Err(failure), Order::State) if failure.code != 0 => tell(News::State(None)),
+            (Err(failure), Order::State) if failure.code != 0 => tell(News::Unclear),
             (Err(failure), _) if failure.code == 0 => return Err(failure),
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// 找出新的或有变动的歌单并读取。`known` 记着每个歌单上次有哪些歌
+fn check(script: &mut Script, known: &mut HashMap<String, Value>, news: &Sender<News>) -> Result<(), Failure> {
+    let digest = script.call("digest", json!({}))?;
+    let lists: Vec<&Value> = digest.as_array().into_iter().flatten().collect();
+    let _ = news.send(News::Playlists(lists.iter().map(|p| Playlist::empty(words(&p["id"]), words(&p["name"]))).collect()));
+    for list in lists {
+        let id = words(&list["id"]);
+        if known.get(&id) == Some(&list["db"]) {
+            continue;
+        }
+        match script.call("tracks", json!({ "id": id })) {
+            Ok(found) => {
+                known.insert(id.clone(), found["db"].clone());
+                let _ = news.send(News::Songs { playlist: id, songs: songs(&found) });
+            }
+            Err(failure) if failure.code == 0 => return Err(failure),
+            Err(_) => {} // 某个歌单读不出来，不影响其他歌单，下次再试
         }
     }
     Ok(())
@@ -210,5 +240,39 @@ mod tests {
 
         let list = songs(&json!({ "db": [1, 2], "title": ["a", "b"], "artist": ["x", null], "album": ["", ""], "seconds": [1.0, 2.0], "liked": [false, true] }));
         assert_eq!((list.len(), list[1].artist.as_str(), list[1].liked), (2, "", true));
+    }
+
+    /// 只读取，不改动。和真实的 Apple Music 逐首核对：cargo test real_playlists -- --ignored --nocapture
+    #[test]
+    #[ignore = "需要 Apple Music"]
+    fn real_playlists_match_song_by_song() {
+        let mut script = Script::start().unwrap();
+        let (news, inbox) = channel();
+        assert!(check(&mut script, &mut HashMap::new(), &news).is_ok());
+        let mut library = crate::library::Library::default();
+        for item in inbox.try_iter() {
+            match item {
+                News::Playlists(lists) => library.catalogue(lists),
+                News::Songs { playlist, songs } => library.fill(&playlist, songs),
+                _ => {}
+            }
+        }
+        // 换一种读法：逐个歌单、按歌一次读出整条记录
+        let source = "const m=Application('Music');const o={};const a=m.playlists,s=a.specialKind(),k=a.class();s.forEach((x,i)=>{if(x==='none'&&k[i]!=='folderPlaylist')o[m.playlists[i].persistentID()]=m.playlists[i].tracks.properties().map(p=>[p.databaseID,p.name,p.artist])});JSON.stringify(o)";
+        let out = Command::new("/usr/bin/osascript").args(["-l", "JavaScript", "-e", source]).output().unwrap();
+        let truth: Value = serde_json::from_slice(&out.stdout).unwrap();
+        for list in &library.playlists {
+            let ours: Vec<Value> = list.songs.iter().map(|&s| &library.songs[s]).map(|s| json!([s.db, s.title, s.artist])).collect();
+            let theirs = truth[&list.id].as_array().unwrap();
+            let wrong = ours.iter().zip(theirs).filter(|(a, b)| a != b).count();
+            println!("歌单 {} 首，对不上 {wrong} 首", ours.len());
+            assert_eq!((ours.len(), wrong), (theirs.len(), 0));
+        }
+        assert_eq!(library.playlists.len(), truth.as_object().unwrap().len());
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            assert!(script.call("state", json!({})).is_ok());
+        }
+        println!("读一次状态 {:?}", started.elapsed() / 20);
     }
 }
